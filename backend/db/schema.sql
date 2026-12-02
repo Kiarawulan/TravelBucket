@@ -7,6 +7,7 @@ create table if not exists public.profiles(
   email text,
   full_name text not null default '',
   avatar_url text,
+  role text not null default 'user' check (role in ('user','admin')),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -31,8 +32,10 @@ insert into public.profiles(id,email,full_name)
 select id,email,coalesce(raw_user_meta_data ->> 'name','') from auth.users
 on conflict(id) do update set email=excluded.email,full_name=excluded.full_name,updated_at=now();
 create table if not exists public.categories(id uuid primary key default gen_random_uuid(),name text not null unique,description text not null default '');
-create table if not exists public.destinations(id uuid primary key default gen_random_uuid(),name text not null,description text not null default '',location text not null default '',price bigint not null default 0 check(price>=0),image text not null default '',ideal_duration text not null default '2–3 hari',category_id uuid references public.categories(id) on delete set null,created_at timestamptz not null default now());
+create table if not exists public.destinations(id uuid primary key default gen_random_uuid(),name text not null,description text not null default '',location text not null default '',price bigint not null default 0 check(price>=0),image text not null default '',images text[] not null default '{}',maps_url text not null default '',ideal_duration text not null default '2–3 hari',category_id uuid references public.categories(id) on delete set null,created_at timestamptz not null default now());
 alter table public.destinations add column if not exists ideal_duration text not null default '2–3 hari';
+alter table public.destinations add column if not exists images text[] not null default '{}';
+alter table public.destinations add column if not exists maps_url text not null default '';
 create table if not exists public.bucket_list(user_id uuid not null references auth.users(id) on delete cascade,destination_id uuid not null references public.destinations(id) on delete cascade,status text not null default 'planned' check(status in('planned','visited')),created_at timestamptz not null default now(),primary key(user_id,destination_id));
 create table if not exists public.favorites(user_id uuid not null references auth.users(id) on delete cascade,destination_id uuid not null references public.destinations(id) on delete cascade,created_at timestamptz not null default now(),primary key(user_id,destination_id));
 -- Upgrade legacy global travel lists to account-owned rows. Old anonymous rows have no owner, so discard them instead of exposing them to every account.
@@ -101,3 +104,70 @@ update public.destinations set image='https://images.unsplash.com/photo-16235981
 update public.destinations set image='https://images.unsplash.com/photo-1619880889144-d6e252999afa?auto=format&fit=crop&w=1200&q=85' where name='Labuan Bajo';
 update public.destinations set image='https://bimasbuddha.kemenag.go.id/borobudur/360/pictures/25.jpg' where name='Candi Borobudur';
 update public.destinations set image='https://images.unsplash.com/photo-1532253240322-146d5987f692?auto=format&fit=crop&w=1200&q=85' where name='Nusa Penida';
+
+-- Penyiapan admin dan metadata peta/foto.
+-- Jalankan sekali di Supabase Dashboard > SQL Editor setelah deploy kode.
+-- 1. Menambahkan role admin dan metadata peta/foto tambahan.
+-- 2. Memastikan hanya admin yang dapat mengubah katalog destinasi/kategori.
+
+alter table public.profiles
+  add column if not exists role text not null default 'user';
+
+do $$ begin
+  if not exists (
+    select 1 from pg_constraint
+    where conname = 'profiles_role_check'
+      and conrelid = 'public.profiles'::regclass
+  ) then
+    alter table public.profiles add constraint profiles_role_check
+      check (role in ('user', 'admin'));
+  end if;
+end $$;
+
+-- Pengguna tidak dapat menaikkan role-nya sendiri melalui API/browser.
+create or replace function public.prevent_profile_role_escalation()
+returns trigger language plpgsql set search_path = '' as $$
+begin
+  if auth.uid() is not null and new.role is distinct from old.role then
+    raise exception 'Role hanya dapat diubah oleh pengelola database.';
+  end if;
+  return new;
+end;
+$$;
+drop trigger if exists protect_profile_role on public.profiles;
+create trigger protect_profile_role before update on public.profiles
+for each row execute function public.prevent_profile_role_escalation();
+
+alter table public.destinations
+  add column if not exists maps_url text not null default '',
+  add column if not exists images text[] not null default '{}';
+
+-- Fungsi SECURITY DEFINER mencegah policy katalog membaca profiles secara rekursif.
+create or replace function public.is_travelbucket_admin()
+returns boolean language sql stable security definer set search_path = '' as $$
+  select exists (
+    select 1 from public.profiles p
+    where p.id = (select auth.uid()) and p.role = 'admin'
+  );
+$$;
+revoke all on function public.is_travelbucket_admin() from public;
+grant execute on function public.is_travelbucket_admin() to authenticated;
+
+alter table public.destinations enable row level security;
+alter table public.categories enable row level security;
+
+drop policy if exists "destinations insertable" on public.destinations;
+drop policy if exists "admin manage destinations" on public.destinations;
+create policy "admin manage destinations" on public.destinations
+  for all to authenticated
+  using (public.is_travelbucket_admin())
+  with check (public.is_travelbucket_admin());
+
+drop policy if exists "admin manage categories" on public.categories;
+create policy "admin manage categories" on public.categories
+  for all to authenticated
+  using (public.is_travelbucket_admin())
+  with check (public.is_travelbucket_admin());
+
+-- Naikkan hanya akun pengelola yang kamu pilih setelah akun itu dibuat.
+-- Contoh: update public.profiles set role='admin' where email='email-kamu@example.com';
